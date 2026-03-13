@@ -32,6 +32,12 @@ func NewCmdNote(f cmdutils.Factory) *cobra.Command {
 			# Open your editor to compose a multi-line comment
 			$ glab mr note 123
 
+			# Add an inline diff note on a specific line of a file
+			$ glab mr note 123 -m "Fix this" --file path/to/file.py --line 42
+
+			# Add an inline diff note on a deleted line
+			$ glab mr note 123 -m "Why was this removed?" --file path/to/file.py --old-line 38
+
 			# Resolve a discussion by note ID
 			$ glab mr note 123 --resolve 3107030349
 
@@ -84,6 +90,15 @@ func NewCmdNote(f cmdutils.Factory) *cobra.Command {
 
 			uniqueNoteEnabled, _ := cmd.Flags().GetBool("unique")
 
+			// Check for inline diff note flags
+			file, _ := cmd.Flags().GetString("file")
+			line, _ := cmd.Flags().GetInt64("line")
+			oldLine, _ := cmd.Flags().GetInt64("old-line")
+
+			if file != "" {
+				return createDiffNote(client, f, mr, repo, body, file, line, oldLine)
+			}
+
 			if uniqueNoteEnabled {
 				opts := &gitlab.ListMergeRequestNotesOptions{ListOptions: gitlab.ListOptions{PerPage: api.DefaultListLimit}}
 				notes, _, err := client.Notes.ListMergeRequestNotes(repo.FullName(), mr.IID, opts)
@@ -112,12 +127,58 @@ func NewCmdNote(f cmdutils.Factory) *cobra.Command {
 	mrCreateNoteCmd.Flags().Bool("unique", false, "Don't create a comment or note if it already exists.")
 	mrCreateNoteCmd.Flags().Int64("resolve", 0, "Resolve the discussion containing the specified note ID.")
 	mrCreateNoteCmd.Flags().Int64("unresolve", 0, "Unresolve the discussion containing the specified note ID.")
+	mrCreateNoteCmd.Flags().String("file", "", "File path for an inline diff note. Requires --line or --old-line.")
+	mrCreateNoteCmd.Flags().Int64("line", 0, "New-side line number for an inline diff note (use with --file).")
+	mrCreateNoteCmd.Flags().Int64("old-line", 0, "Old-side line number for an inline diff note on deleted lines (use with --file).")
 
 	mrCreateNoteCmd.MarkFlagsMutuallyExclusive("message", "resolve")
 	mrCreateNoteCmd.MarkFlagsMutuallyExclusive("message", "unresolve")
 	mrCreateNoteCmd.MarkFlagsMutuallyExclusive("resolve", "unresolve")
+	mrCreateNoteCmd.MarkFlagsMutuallyExclusive("line", "old-line")
 
 	return mrCreateNoteCmd
+}
+
+func createDiffNote(client *gitlab.Client, f cmdutils.Factory, mr *gitlab.MergeRequest, repo glrepo.Interface, body, file string, line, oldLine int64) error {
+	if line == 0 && oldLine == 0 {
+		return fmt.Errorf("--file requires either --line or --old-line")
+	}
+
+	diffRefs := mr.DiffRefs
+	if diffRefs.BaseSha == "" || diffRefs.HeadSha == "" || diffRefs.StartSha == "" {
+		return fmt.Errorf("merge request !%d is missing diff refs; cannot create inline note", mr.IID)
+	}
+
+	position := &gitlab.PositionOptions{
+		BaseSHA:      gitlab.Ptr(diffRefs.BaseSha),
+		HeadSHA:      gitlab.Ptr(diffRefs.HeadSha),
+		StartSHA:     gitlab.Ptr(diffRefs.StartSha),
+		PositionType: gitlab.Ptr("text"),
+		NewPath:      gitlab.Ptr(file),
+		OldPath:      gitlab.Ptr(file),
+	}
+
+	if line != 0 {
+		position.NewLine = gitlab.Ptr(line)
+	}
+	if oldLine != 0 {
+		position.OldLine = gitlab.Ptr(oldLine)
+	}
+
+	opts := &gitlab.CreateMergeRequestDiscussionOptions{
+		Body:     gitlab.Ptr(body),
+		Position: position,
+	}
+
+	discussion, _, err := client.Discussions.CreateMergeRequestDiscussion(repo.FullName(), mr.IID, opts)
+	if err != nil {
+		return err
+	}
+
+	if len(discussion.Notes) > 0 {
+		fmt.Fprintf(f.IO().StdOut, "%s#note_%d\n", mr.WebURL, discussion.Notes[0].ID)
+	}
+	return nil
 }
 
 func resolveDiscussion(client *gitlab.Client, f cmdutils.Factory, mr *gitlab.MergeRequest, repo glrepo.Interface, noteID int64, resolve bool) error {
@@ -184,6 +245,6 @@ func resolveDiscussion(client *gitlab.Client, f cmdutils.Factory, mr *gitlab.Mer
 		return fmt.Errorf("failed to %s discussion: %w", action, err)
 	}
 
-	fmt.Fprintf(f.IO().StdOut, "✓ Discussion %sd (note #%d in !%d)\n", action, noteID, mr.IID)
+	fmt.Fprintf(f.IO().StdOut, "\u2713 Discussion %sd (note #%d in !%d)\n", action, noteID, mr.IID)
 	return nil
 }

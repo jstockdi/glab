@@ -429,3 +429,171 @@ func Test_mrNote_unresolve(t *testing.T) {
 		assert.Contains(t, output.String(), "✓ Discussion unresolved (note #300 in !1)")
 	})
 }
+
+func Test_mrNote_diffNote(t *testing.T) {
+	t.Parallel()
+
+	mrWithDiffRefs := &gitlab.MergeRequest{
+		BasicMergeRequest: gitlab.BasicMergeRequest{
+			ID:     1,
+			IID:    1,
+			WebURL: "https://gitlab.com/OWNER/REPO/merge_requests/1",
+		},
+		DiffRefs: gitlab.MergeRequestDiffRefs{
+			BaseSha:  "aaa111",
+			HeadSha:  "bbb222",
+			StartSha: "aaa111",
+		},
+	}
+
+	t.Run("inline diff note on new line", func(t *testing.T) {
+		t.Parallel()
+
+		testClient := gitlabtesting.NewTestClient(t)
+
+		testClient.MockMergeRequests.EXPECT().
+			GetMergeRequest("OWNER/REPO", int64(1), gomock.Any()).
+			Return(mrWithDiffRefs, nil, nil)
+
+		testClient.MockDiscussions.EXPECT().
+			CreateMergeRequestDiscussion("OWNER/REPO", int64(1), gomock.Any()).
+			DoAndReturn(func(pid any, mrIID int64, opts *gitlab.CreateMergeRequestDiscussionOptions, options ...gitlab.RequestOptionFunc) (*gitlab.Discussion, *gitlab.Response, error) {
+				assert.Equal(t, "Fix this line", *opts.Body)
+				require.NotNil(t, opts.Position)
+				assert.Equal(t, "aaa111", *opts.Position.BaseSHA)
+				assert.Equal(t, "bbb222", *opts.Position.HeadSHA)
+				assert.Equal(t, "aaa111", *opts.Position.StartSHA)
+				assert.Equal(t, "text", *opts.Position.PositionType)
+				assert.Equal(t, "src/main.go", *opts.Position.NewPath)
+				assert.Equal(t, "src/main.go", *opts.Position.OldPath)
+				assert.Equal(t, int64(42), *opts.Position.NewLine)
+				assert.Nil(t, opts.Position.OldLine)
+				return &gitlab.Discussion{
+					ID: "disc123",
+					Notes: []*gitlab.Note{
+						{ID: 500, Body: "Fix this line"},
+					},
+				}, nil, nil
+			})
+
+		exec := cmdtest.SetupCmdForTest(t, func(f cmdutils.Factory) *cobra.Command {
+			return NewCmdNote(f)
+		}, true,
+			cmdtest.WithGitLabClient(testClient.Client),
+			cmdtest.WithBaseRepo("OWNER", "REPO", ""),
+			cmdtest.WithConfig(config.NewFromString("editor: vi")),
+		)
+
+		output, err := exec(`1 -m "Fix this line" --file src/main.go --line 42`)
+		require.NoError(t, err)
+		assert.Empty(t, output.Stderr())
+		assert.Equal(t, "https://gitlab.com/OWNER/REPO/merge_requests/1#note_500\n", output.String())
+	})
+
+	t.Run("inline diff note on old (deleted) line", func(t *testing.T) {
+		t.Parallel()
+
+		testClient := gitlabtesting.NewTestClient(t)
+
+		testClient.MockMergeRequests.EXPECT().
+			GetMergeRequest("OWNER/REPO", int64(1), gomock.Any()).
+			Return(mrWithDiffRefs, nil, nil)
+
+		testClient.MockDiscussions.EXPECT().
+			CreateMergeRequestDiscussion("OWNER/REPO", int64(1), gomock.Any()).
+			DoAndReturn(func(pid any, mrIID int64, opts *gitlab.CreateMergeRequestDiscussionOptions, options ...gitlab.RequestOptionFunc) (*gitlab.Discussion, *gitlab.Response, error) {
+				assert.Equal(t, "Why removed?", *opts.Body)
+				require.NotNil(t, opts.Position)
+				assert.Equal(t, int64(38), *opts.Position.OldLine)
+				assert.Nil(t, opts.Position.NewLine)
+				return &gitlab.Discussion{
+					ID: "disc456",
+					Notes: []*gitlab.Note{
+						{ID: 501, Body: "Why removed?"},
+					},
+				}, nil, nil
+			})
+
+		exec := cmdtest.SetupCmdForTest(t, func(f cmdutils.Factory) *cobra.Command {
+			return NewCmdNote(f)
+		}, true,
+			cmdtest.WithGitLabClient(testClient.Client),
+			cmdtest.WithBaseRepo("OWNER", "REPO", ""),
+			cmdtest.WithConfig(config.NewFromString("editor: vi")),
+		)
+
+		output, err := exec(`1 -m "Why removed?" --file src/main.go --old-line 38`)
+		require.NoError(t, err)
+		assert.Empty(t, output.Stderr())
+		assert.Equal(t, "https://gitlab.com/OWNER/REPO/merge_requests/1#note_501\n", output.String())
+	})
+
+	t.Run("--file without --line or --old-line errors", func(t *testing.T) {
+		t.Parallel()
+
+		testClient := gitlabtesting.NewTestClient(t)
+
+		testClient.MockMergeRequests.EXPECT().
+			GetMergeRequest("OWNER/REPO", int64(1), gomock.Any()).
+			Return(mrWithDiffRefs, nil, nil)
+
+		exec := cmdtest.SetupCmdForTest(t, func(f cmdutils.Factory) *cobra.Command {
+			return NewCmdNote(f)
+		}, true,
+			cmdtest.WithGitLabClient(testClient.Client),
+			cmdtest.WithBaseRepo("OWNER", "REPO", ""),
+			cmdtest.WithConfig(config.NewFromString("editor: vi")),
+		)
+
+		_, err := exec(`1 -m "orphan comment" --file src/main.go`)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "--file requires either --line or --old-line")
+	})
+
+	t.Run("missing diff refs errors", func(t *testing.T) {
+		t.Parallel()
+
+		testClient := gitlabtesting.NewTestClient(t)
+
+		mrNoDiffRefs := &gitlab.MergeRequest{
+			BasicMergeRequest: gitlab.BasicMergeRequest{
+				ID:     2,
+				IID:    2,
+				WebURL: "https://gitlab.com/OWNER/REPO/merge_requests/2",
+			},
+		}
+
+		testClient.MockMergeRequests.EXPECT().
+			GetMergeRequest("OWNER/REPO", int64(2), gomock.Any()).
+			Return(mrNoDiffRefs, nil, nil)
+
+		exec := cmdtest.SetupCmdForTest(t, func(f cmdutils.Factory) *cobra.Command {
+			return NewCmdNote(f)
+		}, true,
+			cmdtest.WithGitLabClient(testClient.Client),
+			cmdtest.WithBaseRepo("OWNER", "REPO", ""),
+			cmdtest.WithConfig(config.NewFromString("editor: vi")),
+		)
+
+		_, err := exec(`2 -m "comment" --file src/main.go --line 10`)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "missing diff refs")
+	})
+
+	t.Run("--line and --old-line are mutually exclusive", func(t *testing.T) {
+		t.Parallel()
+
+		testClient := gitlabtesting.NewTestClient(t)
+
+		exec := cmdtest.SetupCmdForTest(t, func(f cmdutils.Factory) *cobra.Command {
+			return NewCmdNote(f)
+		}, true,
+			cmdtest.WithGitLabClient(testClient.Client),
+			cmdtest.WithBaseRepo("OWNER", "REPO", ""),
+			cmdtest.WithConfig(config.NewFromString("editor: vi")),
+		)
+
+		_, err := exec(`1 -m "comment" --file src/main.go --line 10 --old-line 5`)
+		require.Error(t, err)
+	})
+}
